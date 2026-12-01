@@ -263,6 +263,8 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     private var commandRecognizer: SFSpeechRecognizer?
     private var commandRequest: SFSpeechAudioBufferRecognitionRequest?
     private var commandTask: SFSpeechRecognitionTask?
+    /// Which recognition task is current, so a cancelled one cannot restart it.
+    private let commandTaskGate = CommandTaskGate()
     private var commandResultCallback: ((String, Bool) -> Void)?
     private var isCommandRecognitionActive: Bool = false
     // Serializes command start/stop/restart so they don't race the worker thread.
@@ -342,6 +344,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             self?.bridgedLog(message)
         }
         speechClassifier.log = { [weak self] message in
+            self?.bridgedLog(message)
+        }
+        commandTaskGate.log = { [weak self] message in
             self?.bridgedLog(message)
         }
         setupAudioInterruptionHandling()
@@ -1567,6 +1572,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             self.recordingControlQueue.sync { self.isCommandRecognitionActive = false }
             self.commandRestartWorkItem?.cancel()
             self.commandRestartWorkItem = nil
+            self.commandTaskGate.end()
             self.commandRequest?.endAudio()
             self.commandTask?.cancel()
             self.commandTask = nil
@@ -4172,6 +4178,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             self.recordingControlQueue.sync { self.isCommandRecognitionActive = false }
             self.commandRestartWorkItem?.cancel()
             self.commandRestartWorkItem = nil
+            self.commandTaskGate.end()
             self.commandRequest?.endAudio()
             self.commandTask?.cancel()
             self.commandTask = nil
@@ -4189,7 +4196,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// terminates (~1 min cap / silence / error), so we recreate it to listen
     /// continuously across the alarm/snooze window.
     private func startCommandRecognitionTask() {
-        // Tear down any previous request/task first.
+        // Tear down any previous request/task first. From here its callbacks
+        // are ignored: cancel() still delivers a late error.
+        let token = commandTaskGate.begin()
         commandTask?.cancel()
         commandTask = nil
         commandRequest?.endAudio()
@@ -4210,7 +4219,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         bridgedLog("🎙️ [VC] recognition task started (automatic mode, supportsOnDevice: \(recognizer.supportsOnDeviceRecognition))")
 
         commandTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self = self else { return }
+            guard let self = self, self.commandTaskGate.accepts(token) else { return }
             if let result = result {
                 let text = result.bestTranscription.formattedString
                 self.bridgedLog("🎙️ [VC] SR result: \(text.count) chars isFinal: \(result.isFinal)")
@@ -4223,7 +4232,11 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             // while still active, with a backoff so a persistent failure can't spin
             // in a tight loop.
             if error != nil || (result?.isFinal ?? false) {
-                self.commandControlQueue.async { self.restartCommandTaskIfActive() }
+                self.commandControlQueue.async {
+                    // The task can be stopped or replaced while this waits.
+                    guard self.commandTaskGate.accepts(token) else { return }
+                    self.restartCommandTaskIfActive()
+                }
             }
         }
     }
