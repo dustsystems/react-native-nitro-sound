@@ -6,7 +6,8 @@ import AVFoundation
 /// and the converter between them (DUS-3299).
 ///
 /// Immutable on purpose. `Sound` replaces the whole object on every recorder
-/// tap install instead of mutating fields, so a reader that took a snapshot
+/// tap install, and on a sleep-capture tap reinstall whose input format changed
+/// (DUS-3366), instead of mutating fields, so a reader that took a snapshot
 /// keeps a consistent set, and the converter it is using stays alive until it
 /// lets go. Nothing here may be swapped in place.
 final class TapPipeline {
@@ -38,6 +39,17 @@ final class TapPipeline {
         self.inputFormat = inputFormat
         self.targetFormat = target
         self.converter = converter
+    }
+
+    /// The pipeline a tap reinstall at `format` should use. The same object when
+    /// the format is unchanged, a fresh one when it changed (an audio route
+    /// change), so the converter matches what the new tap delivers. nil only
+    /// when a fresh one is needed and cannot be built: the caller keeps this
+    /// one then. Allocates on a change, so never call it on the real-time
+    /// thread (DUS-3366).
+    func pipeline(forReinstallAt format: AVAudioFormat) -> TapPipeline? {
+        if inputFormat == format { return self }
+        return TapPipeline(inputFormat: format)
     }
 
     /// Consumer-side discard of everything queued so far, so a new sink starts

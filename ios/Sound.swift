@@ -193,8 +193,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     // Tap does copy-only to SPSC buffer, worker does all processing
     /// The recorder's ring buffer, formats and converter, replaced as one
     /// immutable object (DUS-3299). Written only on tapControlQueue (installTap
-    /// builds a fresh one; stopRecorder and full teardown clear it), always
-    /// through setTapPipeline. Non-real-time readers take one snapshot per pass
+    /// builds a fresh one; a sleep-capture tap reinstall replaces it when the
+    /// input format changed, DUS-3366; stopRecorder and full teardown clear
+    /// it), always through setTapPipeline. Non-real-time readers take one snapshot per pass
     /// with currentTapPipeline(); a snapshot keeps its pipeline alive, so a swap
     /// can never free a converter or ring in use. The real-time tap never reads
     /// this property: its block captures its own ring at install time.
@@ -1372,6 +1373,29 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         tapPipelineLock.lock()
         defer { tapPipelineLock.unlock() }
         return tapPipeline
+    }
+
+    /// The pipeline a sleep-capture tap reinstall at `format` writes to. Must run
+    /// on tapControlQueue. Publishes nothing: the caller calls
+    /// publishReinstalledPipeline only after the install succeeds. nil when no recorder pipeline exists
+    /// (nothing to rebuild). If a pipeline for a changed format cannot be built,
+    /// the current one is kept, so the next dream recording is not refused
+    /// (DUS-3366).
+    private func pipelineForTapReinstall(format: AVAudioFormat) -> TapPipeline? {
+        guard let current = currentTapPipeline() else { return nil }
+        guard let pipeline = current.pipeline(forReinstallAt: format) else {
+            bridgedLog("❌ Tap reinstall: converter init failed for \(format); keeping the pipeline for \(current.inputFormat)")
+            return current
+        }
+        return pipeline
+    }
+
+    /// Publishes the pipeline a successful tap reinstall writes to. Must run on
+    /// tapControlQueue. A no-op when the reinstall kept the current one.
+    private func publishReinstalledPipeline(_ pipeline: TapPipeline?) {
+        guard let pipeline, let current = currentTapPipeline(), pipeline !== current else { return }
+        setTapPipeline(pipeline)
+        bridgedLog("🎤 Tap reinstall: input format changed \(current.inputFormat) → \(pipeline.inputFormat), pipeline rebuilt")
     }
 
     /// Discards everything queued in `pipeline`'s ring, consumer side, so a new
@@ -4422,16 +4446,18 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         var installError: Error?
         tapControlQueue.sync {
             if !isInputTapInstalled {
+                let pipeline = pipelineForTapReinstall(format: hwFormat)
                 do {
                     try ObjCExceptionCatcher.installTap(
                         on: engine.inputNode,
                         bus: 0,
                         bufferSize: 1024,
                         format: hwFormat,
-                        block: makeInputTapBlock(ring: currentTapPipeline()?.ring),
+                        block: makeInputTapBlock(ring: pipeline?.ring),
                         removeFirst: false
                     )
                     isInputTapInstalled = true
+                    publishReinstalledPipeline(pipeline)
                     bridgedLog("🎙️🟠 TAP INSTALLED (sleep capture keep-alive)")
                 } catch {
                     installError = error
@@ -4457,16 +4483,18 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 if !isInputTapInstalled, sessionMode == .playAndRecord, let engine = audioEngine {
                     let hw = engine.inputNode.outputFormat(forBus: 0)
                     if hw.sampleRate > 0, hw.channelCount > 0 {
+                        let pipeline = pipelineForTapReinstall(format: hw)
                         do {
                             try ObjCExceptionCatcher.installTap(
                                 on: engine.inputNode,
                                 bus: 0,
                                 bufferSize: 1024,
                                 format: hw,
-                                block: makeInputTapBlock(ring: currentTapPipeline()?.ring),
+                                block: makeInputTapBlock(ring: pipeline?.ring),
                                 removeFirst: false
                             )
                             isInputTapInstalled = true
+                            publishReinstalledPipeline(pipeline)
                             bridgedLog("🎙️🟠 TAP REINSTALLED at arm (was removed in the ensure→arm window)")
                         } catch {
                             bridgedLog("⚠️ TAP REINSTALL at arm failed: \(error.localizedDescription)")
