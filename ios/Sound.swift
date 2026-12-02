@@ -434,7 +434,11 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         }
 
         do {
-            try engine.start()
+            // Through the ObjC exception boundary, not a bare `try engine.start()`: with no
+            // microphone format (0 Hz, 0 channels) on a play-and-record graph, start raises
+            // an NSException that Swift cannot catch and the app aborts (DUS-4019). Caught,
+            // it lands in the catch below like any other start failure.
+            try ObjCExceptionCatcher.start(engine)
             audioEngineInitialized = true
             // A fresh engine has a fresh graph — any stale failure flag from a torn-down
             // engine must not leak forward (review finding, DUS-1714).
@@ -693,7 +697,11 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
 
         if !engine.isRunning {
             do {
-                try engine.start()
+                // Through the ObjC exception boundary (DUS-4019): recoverEngineLocked skips
+                // when the input has no format ("recovery skip: no input format"), and this
+                // fallback then starts the same graph; a bare `try engine.start()` aborted the
+                // app on the NSException that start raises there.
+                try ObjCExceptionCatcher.start(engine)
                 bridgedLog("✅ Audio engine restarted")
                 noteRestartSucceeded()
             } catch {

@@ -82,4 +82,27 @@ NSString *const ObjCExceptionCatcherErrorDomain = @"ObjCException";
     }
 }
 
++ (BOOL)startEngine:(AVAudioEngine *)engine error:(NSError **)error {
+    @try {
+        NSError *startError = nil;
+        BOOL started = [engine startAndReturnError:&startError];
+        if (!started) {
+            if (error) {
+                *error = startError ?: [NSError errorWithDomain:@"AVAudioEngineStart" code:-2 userInfo:nil];
+            }
+            return NO;
+        }
+        return YES;
+    } @catch (NSException *exception) {
+        if (error) {
+            NSDictionary *userInfo = @{
+                NSLocalizedDescriptionKey : exception.reason ?: @"unknown ObjC exception",
+                @"ExceptionName" : exception.name ?: @"unknown",
+            };
+            *error = [NSError errorWithDomain:ObjCExceptionCatcherErrorDomain code:-1 userInfo:userInfo];
+        }
+        return NO;
+    }
+}
+
 @end
