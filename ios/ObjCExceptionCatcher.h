@@ -53,6 +53,19 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)playNode:(AVAudioPlayerNode *)node
            error:(NSError **)error NS_SWIFT_NAME(play(_:));
 
+/// Starts `engine` (`startAndReturnError:`) — entirely in Objective-C, inside `@try/@catch`.
+///
+/// Same reason as the methods above: on a play-and-record graph whose input has gone away
+/// (no microphone format, 0 Hz / 0 channels), `startAndReturnError:` raises
+/// `NSException` (`com.apple.coreaudio.avfaudio`, "required condition is false:
+/// IsFormatSampleRateAndChannelCountValid(hwFormat)") instead of returning an error, and
+/// Swift `try engine.start()` cannot see it, so the app aborts (DUS-4019). Returns `YES` on
+/// success. On `NO`, `*error` is either the `NSError` from `startAndReturnError:` (unchanged
+/// from a plain `try engine.start()`), or one built from the caught `NSException` (domain
+/// `ObjCException`).
++ (BOOL)startEngine:(AVAudioEngine *)engine
+              error:(NSError **)error NS_SWIFT_NAME(start(_:));
+
 @end
 
 NS_ASSUME_NONNULL_END
