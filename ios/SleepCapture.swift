@@ -352,6 +352,11 @@ final class SleepCapture {
         }
     }
 
+    /// `active` for code already on `queue`: the tap fan-out hook, which runs
+    /// there (DUS-4160). False only once a stop is under way, so Sound tells a
+    /// real stop's disarm from a watchdog reattach or a dream-recording pause.
+    var isActiveOnCaptureQueue: Bool { active }
+
     func isActive() -> Bool {
         // Called from the JS/bridge thread. Calling from `queue` would
         // deadlock — assert so a future refactor trips in development.
@@ -1232,9 +1237,10 @@ final class SleepCapture {
 
     /// Disarms the RT tap fan-out and drops this class's converter chain.
     /// Sound releases the tap only if no other consumer (recorder, voice
-    /// commands) needs it, and NEVER stops the shared engine on our account —
-    /// the engine stops where it always did (endEngineSession). This class
-    /// never touches the AVAudioSession.
+    /// commands) needs it. On a stop (active already false) Sound also
+    /// releases the engine when this capture started it and no night is
+    /// running (DUS-4160); otherwise the engine stops where it always did
+    /// (endEngineSession). This class never touches the AVAudioSession.
     private func detachFromSharedEngine() {
         setTapFanOutArmed?(false)
         converter = nil
