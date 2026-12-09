@@ -247,11 +247,19 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// async-to-main).
     private let tapControlQueue = DispatchQueue(label: "com.hypnos.tapControl")
     /// True when sleep capture's ensure hook is the party that STARTED the
-    /// engine (alarm-only nights: nothing else would have). Cleared on the
-    /// sleep-capture release below and on endEngineSession. Guards the
-    /// disarm-time engine release so capture never stops an engine someone
-    /// else started.
+    /// engine (a test capture with nothing else running, or an alarm-only
+    /// night, where nothing else would have). Cleared on the sleep-capture
+    /// release below and on endEngineSession. Guards the disarm-time engine
+    /// release so capture never stops an engine someone else started; the
+    /// release also leaves a running night's engine alone (DUS-4160).
     private var engineStartedForSleepCapture = false
+    /// True from a night's setSessionMode (every night calls it once, before
+    /// anything plays, alarm-only nights included) until endEngineSession ends
+    /// that night (DUS-4160). The sleep-capture release never stops an engine
+    /// while it is true: on an alarm-only night the capture's engine is what
+    /// keeps Dust running until the alarm. Written and read on
+    /// engineControlQueue.
+    private var nightEngineSessionOpen = false
 
     // Pre-allocated conversion buffer for worker (reused every chunk)
     private var workerConversionBuffer: AVAudioPCMBuffer?
@@ -353,13 +361,16 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         setupAppStateTrackingForDiagnostics()
     }
 
-    private func setupAudioEngine() throws {
+    /// Returns true when this call built (and started) the engine, false when
+    /// one was already initialized; decided under engineInitLock (DUS-4160).
+    @discardableResult
+    private func setupAudioEngine() throws -> Bool {
         // Thread-safe initialization: serialize access to guard check and initialization
         engineInitLock.lock()
         defer { engineInitLock.unlock() }
 
         guard !audioEngineInitialized else {
-            return
+            return false
         }
 
         // Setup the audio session. One mode for the whole setup (DUS-1956),
@@ -452,6 +463,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             audioEngineInitialized = false
             throw error
         }
+        return true
     }
 
     /// Today's session, unchanged (DUS-1956 moved these lines here verbatim):
@@ -1533,6 +1545,11 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 promise.reject(withError: RuntimeError.error(withMessage: "Self is nil"))
                 return
             }
+            // DUS-4160: the night is over. Cleared before the teardown, so a
+            // capture stop racing it can only stop an engine about to be
+            // destroyed anyway. Not in performFullEngineTeardown, which
+            // setSessionMode also runs at the start of a night.
+            self.engineControlQueue.sync { self.nightEngineSessionOpen = false }
             self.performFullEngineTeardown()
             promise.resolve(withResult: ())
         }
@@ -1721,6 +1738,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             // the next reconfigure; JS never sets the mode mid-ring.
             self.alarmSpeakerOnly = false
             self.alarmTakesOverAudio = false  // DUS-2998, same reason
+            // DUS-4160: a night is starting; the sleep-capture release leaves
+            // its engine alone until endEngineSession.
+            self.engineControlQueue.sync { self.nightEngineSessionOpen = true }
 
             let previous = self.sessionMode
             if previous == requested {
@@ -4375,16 +4395,19 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     ///   until the 7am alarm, so nothing else would have started it).
     /// - DISARM releases ONLY what nothing else needs: the tap is removed iff
     ///   the recorder path doesn't own it and command recognition isn't
-    ///   running. The engine itself is never stopped by sleep capture — it
-    ///   stops exactly where it always did (endEngineSession), so no existing
-    ///   caller's stop semantics change.
+    ///   running. The engine is stopped by sleep capture only when the arm
+    ///   started it and no night is running (releaseEngineAfterSleepCaptureIfIdle,
+    ///   DUS-4160); a night's engine stops where it always did (endEngineSession).
     fileprivate func ensureEngineAndTapForSleepCapture() throws -> AVAudioFormat {
         // Also reached from sleep capture's watchdog, not only from
         // startSleepCapture: never install a tap on a playback session (DUS-1956).
         if sessionMode == .playback {
             throw playbackSessionInputError("sleep capture engine tap")
         }
-        try setupAudioEngine()  // no-op when already initialized (lock-guarded)
+        // DUS-4160: setupAudioEngine() starts the engine it builds, so a cold
+        // arm never reaches the start branch below; it reports whether this
+        // call built it (lock-guarded no-op otherwise).
+        let builtForCapture = try setupAudioEngine()
         // DUS-1956 defence: same re-check as startRecorder, for a mode switch
         // that landed while this call waited on engineInitLock.
         if sessionMode == .playback {
@@ -4392,6 +4415,10 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         }
         guard let engine = audioEngine else {
             throw RuntimeError.error(withMessage: "Audio engine unavailable for sleep capture")
+        }
+        if builtForCapture {
+            engineStartedForSleepCapture = true
+            bridgedLog("😴 Engine started for sleep capture (cold arm)")
         }
         if !engine.isRunning || engineRecoveryFailed {
             // The shared session may be inactive (post-endEngineSession
@@ -4450,7 +4477,14 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// path re-checks the tap under the lock so a stopRecorder that removed it
     /// in the ensure→arm window can't leave capture armed against no tap.
     fileprivate func setSleepCaptureFanOutArmed(_ armed: Bool) {
-        defer { if !armed { releaseEngineAfterSleepCaptureIfIdle() } }
+        // DUS-4160: release the engine only on a real stop. A watchdog
+        // reattach or a dream-recording pause disarms too, with capture still
+        // active; releasing then would tear down an engine about to be reused.
+        defer {
+            if !armed && !SleepCapture.shared.isActiveOnCaptureQueue {
+                releaseEngineAfterSleepCaptureIfIdle()
+            }
+        }
         tapControlQueue.sync {
             spsc_store_release_i64(sleepCaptureFanOutArmed, armed ? 1 : 0)
             if armed {
@@ -4500,6 +4534,14 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         // (DUS-1714) — the caller here is always SleepCapture's own `com.dust.sleepcapture`
         // queue, never engineControlQueue, so .sync is safe.
         engineControlQueue.sync {
+            // DUS-4160: during a night the engine belongs to the night (on an
+            // alarm-only night it keeps Dust running until the alarm), and
+            // endEngineSession ends it, as always.
+            guard !nightEngineSessionOpen else {
+                engineStartedForSleepCapture = false
+                bridgedLog("😴 [SC] engine kept after sleep-capture disarm (a night is running)")
+                return
+            }
             teardownInFlight = true
             engineStartedForSleepCapture = false
             if let engine = audioEngine, engine.isRunning {
