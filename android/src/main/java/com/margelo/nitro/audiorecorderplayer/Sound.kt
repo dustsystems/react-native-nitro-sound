@@ -327,9 +327,11 @@ class HybridSound : HybridSoundSpec() {
     }
 
     // Playback methods
+    // startVolume is accepted for the shared spec (CON-4) and not used on Android.
     override fun startPlayer(
         uri: String?,
-        httpHeaders: Map<String, String>?
+        httpHeaders: Map<String, String>?,
+        startVolume: Double?
     ): Promise<String> {
         val promise = Promise<String>()
 

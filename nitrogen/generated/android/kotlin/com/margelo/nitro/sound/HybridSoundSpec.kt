@@ -72,7 +72,7 @@ abstract class HybridSoundSpec: HybridObject() {
   
   @DoNotStrip
   @Keep
-  abstract fun startPlayer(uri: String?, httpHeaders: Map<String, String>?): Promise<String>
+  abstract fun startPlayer(uri: String?, httpHeaders: Map<String, String>?, startVolume: Double?): Promise<String>
   
   @DoNotStrip
   @Keep

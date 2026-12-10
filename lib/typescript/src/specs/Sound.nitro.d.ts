@@ -144,7 +144,13 @@ export interface Sound extends HybridObject<{
      * The app uses it to end a dream recording after a long silence (DUS-2556).
      */
     getRecordingSilenceMs(): Promise<number>;
-    startPlayer(uri?: string, httpHeaders?: Record<string, string>): Promise<string>;
+    /**
+     * Start playback of `uri`.
+     * @param startVolume Optional starting volume (0.0 to 1.0). When given, the
+     * track starts at this volume instead of the last one set, so it never plays
+     * a moment at a stale louder volume before a later setVolume (CON-4).
+     */
+    startPlayer(uri?: string, httpHeaders?: Record<string, string>, startVolume?: number): Promise<string>;
     stopPlayer(): Promise<string>;
     pausePlayer(): Promise<string>;
     resumePlayer(): Promise<string>;

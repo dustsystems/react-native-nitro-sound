@@ -2903,7 +2903,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
 
     // MARK: - Playback Methods
 
-    public func startPlayer(uri: String?, httpHeaders: Dictionary<String, String>?) throws -> Promise<String> {
+    public func startPlayer(uri: String?, httpHeaders: Dictionary<String, String>?, startVolume: Double?) throws -> Promise<String> {
         let promise = Promise<String>()
 
         // Return immediately and process in background
@@ -2991,6 +2991,13 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
 
                 // Stop any current playback on this node
                 playerNode.stop()
+
+                // CON-4: a starting volume given by the caller becomes the
+                // playback volume before the node plays, so the track never
+                // plays at the previous (stale) volume until a later setVolume.
+                if let startVolume = startVolume, !startVolume.isNaN {
+                    self.playbackVolume = Float(min(max(startVolume, 0.0), 1.0))
+                }
 
                 // Set volume (use playbackVolume if set, otherwise default to 1.0)
                 // CON-4: the node's resting volume is read first, because a
