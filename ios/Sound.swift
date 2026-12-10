@@ -3227,7 +3227,8 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// at 0%). Setting the volume earlier does not help: an idle node's change
     /// waits for its first render. Scheduling this short silence first makes
     /// the ramp happen during silence. Position reads ahead by this lead-in
-    /// until the node's next loop.
+    /// for as long as this node stays current (until a seek, the next
+    /// startPlayer, or a loop crossfade hands over to another node).
     private func scheduleSilentLeadIn(on node: AVAudioPlayerNode) {
         let format = node.outputFormat(forBus: 0)
         let frames = AVAudioFrameCount(format.sampleRate * Self.loopLeadInSeconds)
