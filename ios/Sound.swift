@@ -3091,30 +3091,10 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     private func startSeamlessLoop(audioFile: AVAudioFile, url: URL, startsBelowRestingVolume: Bool) {
         guard let primaryNode = self.currentPlayerNode else { return }
 
-        // CON-4: a volume change on an AVAudioPlayerNode is applied as a ~15 ms
-        // ramp once the mixer renders it, so a node that rests at 1.0 and is
-        // started at 0 plays its first samples while ramping down (a burst at
-        // 0%). The two idle loop nodes are made silent now, ~30 s before the
-        // first two crossfades need them; triggerSeamlessLoopCrossfade keeps
-        // the node after each incoming one silent from then on.
-        let nextNode = self.nextLoopNode(after: primaryNode)
-        self.silenceIdleLoopNode(nextNode)
-        self.silenceIdleLoopNode(nextNode.flatMap { self.nextLoopNode(after: $0) })
-
-        // The start node itself has no time to settle, so it first plays a
-        // short silence that covers the ramp. Only when it starts below its
-        // resting volume; position reads ahead by this lead-in until the
-        // first loop.
+        // CON-4: a node that starts below its resting volume ramps down over
+        // its first ~15 ms and leaks a burst (see scheduleSilentLeadIn).
         if startsBelowRestingVolume {
-            let format = primaryNode.outputFormat(forBus: 0)
-            let frames = AVAudioFrameCount(format.sampleRate * Self.loopLeadInSeconds)
-            if frames > 0, let leadIn = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) {
-                leadIn.frameLength = frames
-                for buffer in UnsafeMutableAudioBufferListPointer(leadIn.mutableAudioBufferList) {
-                    if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
-                }
-                primaryNode.scheduleBuffer(leadIn, completionHandler: nil)
-            }
+            self.scheduleSilentLeadIn(on: primaryNode)
         }
 
         // Schedule first playback
@@ -3195,18 +3175,20 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         let totalDuration = Double(audioFile.length) / audioFile.fileFormat.sampleRate
 
         // Prepare new node
+        // CON-4: read the node's resting volume before it is set to 0. A node
+        // that last faded out rests at 0; one reset by stopPlayer, or left
+        // part-way through a fade, rests above it and would leak a burst.
+        let restingVolume = newNode.volume
         newNode.stop()
         newNode.reset()
         newNode.volume = 0.0
+        if restingVolume > 0 {
+            self.scheduleSilentLeadIn(on: newNode)
+        }
         newNode.scheduleFile(audioFile, at: nil, completionHandler: nil)
         // Pre-schedule next iteration to prevent gaps (maintains buffer queue)
         newNode.scheduleFile(audioFile, at: nil, completionHandler: nil)
         newNode.play()
-
-        // CON-4: the node after this one is idle for the next ~30 s; make it
-        // silent now so the next crossfade starts it at a volume that has
-        // already applied (see startSeamlessLoop).
-        self.silenceIdleLoopNode(self.nextLoopNode(after: newNode))
 
         // Schedule next crossfade IMMEDIATELY (before crossfade completes)
         // This ensures timing is relative to when playback STARTED, not when fade finishes
@@ -3232,23 +3214,23 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         self.loopFadeTimers = [fadeOut, fadeIn]
     }
 
-    /// The node a loop crossfade moves to after `node` (A→B→C→A).
-    private func nextLoopNode(after node: AVAudioPlayerNode) -> AVAudioPlayerNode? {
-        switch self.getPlayerEnum(for: node) {
-        case .playerA: return self.audioPlayerNodeB
-        case .playerB: return self.audioPlayerNodeC
-        case .playerC: return self.audioPlayerNodeA
-        case .none: return nil
+    /// CON-4: a volume change on an AVAudioPlayerNode is applied as a ~15 ms
+    /// ramp when the mixer next renders the node, so a node resting at 1.0
+    /// that starts at 0 plays its first samples while ramping down (a burst
+    /// at 0%). Setting the volume earlier does not help: an idle node's change
+    /// waits for its first render. Scheduling this short silence first makes
+    /// the ramp happen during silence. Position reads ahead by this lead-in
+    /// until the node's next loop.
+    private func scheduleSilentLeadIn(on node: AVAudioPlayerNode) {
+        let format = node.outputFormat(forBus: 0)
+        let frames = AVAudioFrameCount(format.sampleRate * Self.loopLeadInSeconds)
+        guard frames > 0,
+              let leadIn = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+        leadIn.frameLength = frames
+        for buffer in UnsafeMutableAudioBufferListPointer(leadIn.mutableAudioBufferList) {
+            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
         }
-    }
-
-    /// Set an idle loop node to volume 0. Never touches the current node or a
-    /// node that is playing; every path that starts a node sets its volume.
-    private func silenceIdleLoopNode(_ node: AVAudioPlayerNode?) {
-        guard let node = node,
-              node !== self.currentPlayerNode,
-              !node.isPlaying else { return }
-        node.volume = 0.0
+        node.scheduleBuffer(leadIn, completionHandler: nil)
     }
 
     public func setLoopEnabled(enabled: Bool) throws -> Promise<String> {
