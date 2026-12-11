@@ -444,7 +444,11 @@ final class LiveTranscriber: @unchecked Sendable {
             localConverter = converter
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: hardwareFormat) { buffer, _ in
+        // Through the ObjC exception boundary (DUS-4019): installTap raises an NSException,
+        // not a Swift error, when the input format went invalid after the check above, and
+        // Swift cannot catch it. Caught, it throws into startSession's catch like any other
+        // setup failure.
+        let tapBlock: AVAudioNodeTapBlock = { buffer, _ in
             if let converter = localConverter {
                 let ratio = analyzerFormat.sampleRate / hardwareFormat.sampleRate
                 let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up) + 16)
@@ -476,10 +480,22 @@ final class LiveTranscriber: @unchecked Sendable {
                 continuation.yield(AnalyzerInput(buffer: copy))
             }
         }
+        try ObjCExceptionCatcher.installTap(
+            on: inputNode,
+            bus: 0,
+            bufferSize: 4096,
+            format: hardwareFormat,
+            block: tapBlock,
+            removeFirst: false
+        )
 
         engine.prepare()
         do {
-            try engine.start()
+            // Through the ObjC exception boundary, not a bare `try engine.start()`: when the
+            // microphone has no usable format (0 Hz, 0 channels) start raises an NSException
+            // ("IsFormatSampleRateAndChannelCountValid(hwFormat)") that Swift cannot catch,
+            // and the app aborts (DUS-4019). Caught, it fails like any other start failure.
+            try ObjCExceptionCatcher.start(engine)
         } catch {
             inputNode.removeTap(onBus: 0)
             throw error
