@@ -919,6 +919,15 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             let toTypes = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
             bridgedLog("   🎧 headphones disconnected → reporting to JS")
             emitEngineEvent("headphonesDisconnected", "from=\(fromTypes);to=\(toTypes)")
+        } else {
+            // DUS-1799: every other route change goes to the night trail too. Forwarding
+            // only: nothing here reacts to it.
+            emitEngineEvent(RouteChangeEvent.name, RouteChangeEvent.detail(
+                reason: routeChangeReason,
+                rawReason: notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                from: previousRoute,
+                to: session.currentRoute
+            ))
         }
     }
 
@@ -942,6 +951,8 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         bridgedLog("║  Impact:  Session/category state lost; audio handles invalid.")
         bridgedLog("╚════════════════════════════════════════════════════════════════╝")
         logStateSnapshot(context: "media-services-reset")
+        // DUS-1799: a reset ends the night's audio, so the night trail needs it. Forwarding only.
+        emitEngineEvent("mediaServicesReset", "at_ms=\(Int64(Date().timeIntervalSince1970 * 1000))")
     }
 
     @objc private func handleEngineConfigurationChange(notification: Notification) {
@@ -4286,6 +4297,10 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         // the journal dictation path, which both work on-device hardware via Apple's
         // speech service. Requires network.
         request.requiresOnDeviceRecognition = false
+        // DUS-2804: tell iOS the command words are likely, so a short "snooze" is not heard
+        // as something else. The hints are honoured at least by the server recognizer that
+        // the automatic mode above allows.
+        request.contextualStrings = CommandVocabulary.contextualStrings
         commandRequest = request
         bridgedLog("🎙️ [VC] recognition task started (automatic mode, supportsOnDevice: \(recognizer.supportsOnDeviceRecognition))")
 
