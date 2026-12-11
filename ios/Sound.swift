@@ -279,7 +279,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     // Serializes command start/stop/restart so they don't race the worker thread.
     private let commandControlQueue = DispatchQueue(label: "com.hypnos.commandRecognition")
     private var commandRestartWorkItem: DispatchWorkItem?
-    private let commandRestartBackoff: TimeInterval = 0.25  // avoid tight error→restart storms
+    /// Wait before a restart: grows while tasks keep failing (DUS-2925).
+    /// Touched only on commandControlQueue.
+    private var commandRestartBackoff = CommandRestartBackoff()
 
     // MARK: - Live Journal Dictation (SpeechAnalyzer, iOS 26+)
     // Implementation lives in LiveTranscriber.swift; it runs its OWN small
@@ -4267,6 +4269,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 return
             }
             self.commandRecognizer = recognizer
+            self.commandRestartBackoff.reset()
 
             self.startCommandRecognitionTask()
             self.recordingControlQueue.sync { self.ensureWorkerRunning() }
@@ -4337,9 +4340,16 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         commandRequest = request
         bridgedLog("🎙️ [VC] recognition task started (automatic mode, supportsOnDevice: \(recognizer.supportsOnDeviceRecognition))")
 
+        // For the restart backoff (DUS-2925): did this task run normally?
+        // The handler runs on the recognizer's serial queue, so these
+        // captured vars need no lock.
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var deliveredResult = false
+        var ended = false
         commandTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self = self, self.commandTaskGate.accepts(token) else { return }
             if let result = result {
+                deliveredResult = true
                 let text = result.bestTranscription.formattedString
                 self.bridgedLog("🎙️ [VC] SR result: \(text.count) chars isFinal: \(result.isFinal)")
                 self.commandResultCallback?(text, result.isFinal)
@@ -4350,27 +4360,41 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             // Restart on end (final result / ~1-min server cap / silence / error)
             // while still active, with a backoff so a persistent failure can't spin
             // in a tight loop.
-            if error != nil || (result?.isFinal ?? false) {
+            // A task ends once: a second end callback (an error after a final
+            // result) must not count as another failure.
+            if !ended && (error != nil || (result?.isFinal ?? false)) {
+                ended = true
+                let lifetime = ProcessInfo.processInfo.systemUptime - startedAt
+                let heard = deliveredResult
                 self.commandControlQueue.async {
                     // The task can be stopped or replaced while this waits.
                     guard self.commandTaskGate.accepts(token) else { return }
-                    self.restartCommandTaskIfActive()
+                    self.restartCommandTaskIfActive(deliveredResult: heard, lifetime: lifetime)
                 }
             }
         }
     }
 
     /// Re-arm the recognition task after a backoff, if recognition is still active.
-    /// Runs on `commandControlQueue`.
-    private func restartCommandTaskIfActive() {
+    /// The backoff grows while tasks keep failing and resets after one that ran
+    /// normally (CommandRestartBackoff.swift). Runs on `commandControlQueue`.
+    private func restartCommandTaskIfActive(deliveredResult: Bool, lifetime: TimeInterval) {
         guard isCommandRecognitionActive else { return }
+        let failuresBefore = commandRestartBackoff.consecutiveFailures
+        let delay = commandRestartBackoff.delayAfterTaskEnded(deliveredResult: deliveredResult, lifetime: lifetime)
+        let failures = commandRestartBackoff.consecutiveFailures
+        if failures > 0 {
+            bridgedLog(String(format: "🎙️ [VC] restart backoff %.2fs (failed tasks in a row: %d, last lived %.2fs)", delay, failures, lifetime))
+        } else if failuresBefore > 0 {
+            bridgedLog(String(format: "🎙️ [VC] restart backoff reset to %.2fs (task ran normally: result %@, lived %.2fs)", delay, deliveredResult ? "yes" : "no", lifetime))
+        }
         commandRestartWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.isCommandRecognitionActive else { return }
             self.startCommandRecognitionTask()
         }
         commandRestartWorkItem = work
-        commandControlQueue.asyncAfter(deadline: .now() + commandRestartBackoff, execute: work)
+        commandControlQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     // MARK: - Live Journal Dictation (SpeechAnalyzer, iOS 26+)
