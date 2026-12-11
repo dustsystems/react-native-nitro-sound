@@ -1425,7 +1425,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     private func resolveTapReinstall(format: AVAudioFormat) -> TapReinstallPipeline.Outcome {
         let outcome = TapReinstallPipeline.resolve(current: currentTapPipeline(), hardwareFormat: format)
         if case .kept(let current, let reason) = outcome {
-            bridgedLog("❌ Tap reinstall: \(reason); keeping the \(current.inputFormat.sampleRate)Hz/\(current.inputFormat.channelCount)ch pipeline")
+            bridgedLog("❌ Tap reinstall: \(reason); keeping the \(current.inputFormat.sampleRate)Hz/\(current.inputFormat.channelCount)ch pipeline; recordings are converted from that format until the next startRecorder")
         }
         return outcome
     }
