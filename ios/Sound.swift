@@ -234,7 +234,8 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// Whether the persistent input tap is currently installed on the engine's
     /// input node (by any owner). Maintained at every install/remove site.
     private var isInputTapInstalled: Bool = false
-    /// True while the recorder path (startRecorder → installTap) owns the tap.
+    /// True while the recorder path (startRecorder → installTap) owns the tap,
+    /// or since beginRecording took back a retained tap (DUS-4265).
     /// Sleep-capture disarm may only remove the tap when this is false — the
     /// recorder installs the tap at Start Journey and expects it to survive
     /// until stopRecorder/endEngineSession even while no segment is recording.
@@ -2186,6 +2187,10 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         if sessionMode == .playback {
             return Promise<Void>.rejected(withError: playbackSessionInputError("beginRecording"))
         }
+        // A tap that sleep capture kept after a stopRecorder ("RECORDING TAP
+        // RETAINED") goes back to the recorder first, or the pause below
+        // would remove it and this recording would get no audio (DUS-4265).
+        reclaimRetainedTapForRecording()
         // A dream dictation is a deliberate act — sleep capture pauses for its
         // duration so the dictation can't be filed as sleep-talking clips.
         SleepCapture.shared.pauseForDreamRecording()
@@ -2256,6 +2261,24 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         }
 
         return promise
+    }
+
+    /// The recorder takes back a tap that sleep capture kept for itself when
+    /// stopRecorder ran while capture was armed (DUS-4265). Without this, the
+    /// dream-recording pause disarms capture, finds no other consumer and
+    /// removes the tap ("SLEEP-CAPTURE TAP REMOVED"), and the recording starts
+    /// on a ring nothing writes to. Runs on tapControlQueue before the pause
+    /// is queued, so the pause's disarm, which also runs there, keeps the tap.
+    /// The tap then stays the recorder's until stopRecorder or
+    /// endEngineSession, as after startRecorder. No pipeline means
+    /// beginRecording refuses anyway, so there is nothing to keep.
+    /// Never call on tapControlQueue.
+    private func reclaimRetainedTapForRecording() {
+        tapControlQueue.sync {
+            guard isInputTapInstalled, !tapOwnedByRecorder, currentTapPipeline() != nil else { return }
+            tapOwnedByRecorder = true
+            bridgedLog("🎙️🟠 RECORDING TAP RECLAIMED - a dream recording takes the tap back from sleep capture")
+        }
     }
 
     /**
