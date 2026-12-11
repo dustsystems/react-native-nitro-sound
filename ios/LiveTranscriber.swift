@@ -446,8 +446,8 @@ final class LiveTranscriber: @unchecked Sendable {
 
         // Through the ObjC exception boundary (DUS-4019): installTap raises an NSException,
         // not a Swift error, when the input format went invalid after the check above, and
-        // Swift cannot catch it. Caught, it throws into startSession's catch like any other
-        // setup failure.
+        // Swift cannot catch it. Caught, it throws into startPipeline's catch (abandonLocals) like
+        // any other setup failure.
         let tapBlock: AVAudioNodeTapBlock = { buffer, _ in
             if let converter = localConverter {
                 let ratio = analyzerFormat.sampleRate / hardwareFormat.sampleRate
@@ -489,7 +489,8 @@ final class LiveTranscriber: @unchecked Sendable {
             removeFirst: false
         )
 
-        engine.prepare()
+        // No separate engine.prepare(): start prepares the graph itself, and a bare prepare
+        // runs the same hardware-format check outside the boundary (DUS-4019 review).
         do {
             // Through the ObjC exception boundary, not a bare `try engine.start()`: when the
             // microphone has no usable format (0 Hz, 0 channels) start raises an NSException

@@ -799,7 +799,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
 
     /// iOS refused to start the engine: log what the session looked like, and send the first
     /// few refusals after an interruption to the night trail (`engine_event engineRestartRefused`).
-    /// `site` is `recover` (the guarded reconnect) or `restart` (the bare engine.start()).
+    /// `site` is `recover` (the guarded reconnect) or `restart` (the engine start in restartAudioEngine).
     private func noteRestartRefused(site: String, error: NSError) {
         restartDiagnosticsLock.lock()
         restartRefusalsSinceInterruption += 1
