@@ -4366,10 +4366,13 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 ended = true
                 let lifetime = ProcessInfo.processInfo.systemUptime - startedAt
                 let heard = deliveredResult
+                let noSpeech = (error as NSError?).map {
+                    CommandRestartBackoff.isNoSpeechError(domain: $0.domain, code: $0.code)
+                } ?? false
                 self.commandControlQueue.async {
                     // The task can be stopped or replaced while this waits.
                     guard self.commandTaskGate.accepts(token) else { return }
-                    self.restartCommandTaskIfActive(deliveredResult: heard, lifetime: lifetime)
+                    self.restartCommandTaskIfActive(deliveredResult: heard, heardNoSpeech: noSpeech, lifetime: lifetime)
                 }
             }
         }
@@ -4378,15 +4381,18 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// Re-arm the recognition task after a backoff, if recognition is still active.
     /// The backoff grows while tasks keep failing and resets after one that ran
     /// normally (CommandRestartBackoff.swift). Runs on `commandControlQueue`.
-    private func restartCommandTaskIfActive(deliveredResult: Bool, lifetime: TimeInterval) {
+    private func restartCommandTaskIfActive(deliveredResult: Bool, heardNoSpeech: Bool, lifetime: TimeInterval) {
         guard isCommandRecognitionActive else { return }
         let failuresBefore = commandRestartBackoff.consecutiveFailures
-        let delay = commandRestartBackoff.delayAfterTaskEnded(deliveredResult: deliveredResult, lifetime: lifetime)
+        let delay = commandRestartBackoff.delayAfterTaskEnded(
+            deliveredResult: deliveredResult, heardNoSpeech: heardNoSpeech, lifetime: lifetime)
         let failures = commandRestartBackoff.consecutiveFailures
-        if failures > 0 {
-            bridgedLog(String(format: "🎙️ [VC] restart backoff %.2fs (failed tasks in a row: %d, last lived %.2fs)", delay, failures, lifetime))
-        } else if failuresBefore > 0 {
-            bridgedLog(String(format: "🎙️ [VC] restart backoff reset to %.2fs (task ran normally: result %@, lived %.2fs)", delay, deliveredResult ? "yes" : "no", lifetime))
+        if CommandRestartBackoff.shouldLog(consecutiveFailures: failures, previousFailures: failuresBefore) {
+            if failures > 0 {
+                bridgedLog(String(format: "🎙️ [VC] restart backoff %.2fs (failed tasks in a row: %d, last lived %.2fs)", delay, failures, lifetime))
+            } else {
+                bridgedLog(String(format: "🎙️ [VC] restart backoff reset to %.2fs (task ran normally: result %@, no speech %@, lived %.2fs)", delay, deliveredResult ? "yes" : "no", heardNoSpeech ? "yes" : "no", lifetime))
+            }
         }
         commandRestartWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in

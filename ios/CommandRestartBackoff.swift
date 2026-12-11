@@ -12,7 +12,8 @@ import Foundation
 ///
 /// Rule:
 /// - A task that ran normally restarts after `initialDelay`. "Normally" means
-///   it delivered at least one result, or it lived at least
+///   it delivered at least one result, it ended because it heard no speech
+///   (the recognizer worked; the room was quiet), or it lived at least
 ///   `healthyLifetime` before it ended.
 /// - Each task in a row that did neither doubles the wait, up to `maxDelay`.
 ///   So even after a long run of failures, recognition is listening again
@@ -38,9 +39,15 @@ struct CommandRestartBackoff {
     /// Records how a task ended and returns the wait before the next one.
     /// - Parameters:
     ///   - deliveredResult: the task delivered at least one result.
+    ///   - heardNoSpeech: the task ended with the recognizer's "no speech
+    ///     detected" error, which a quiet bedroom gives a working recognizer.
     ///   - lifetime: seconds from the task's start to its end.
-    mutating func delayAfterTaskEnded(deliveredResult: Bool, lifetime: TimeInterval) -> TimeInterval {
-        if deliveredResult || lifetime >= Self.healthyLifetime {
+    mutating func delayAfterTaskEnded(
+        deliveredResult: Bool,
+        heardNoSpeech: Bool = false,
+        lifetime: TimeInterval
+    ) -> TimeInterval {
+        if deliveredResult || heardNoSpeech || lifetime >= Self.healthyLifetime {
             consecutiveFailures = 0
         } else {
             consecutiveFailures += 1
@@ -50,6 +57,19 @@ struct CommandRestartBackoff {
 
     /// `initialDelay` for no failures, doubled for each failure, capped at
     /// `maxDelay`.
+    /// The recognizer's "no speech detected" error: kAFAssistantErrorDomain 1110.
+    static func isNoSpeechError(domain: String, code: Int) -> Bool {
+        domain == "kAFAssistantErrorDomain" && code == 1110
+    }
+
+    /// Whether a restart with this many failures in a row should be logged:
+    /// whenever the delay changes, then every 30th failure at the cap, so a
+    /// night-long streak does not flood the log.
+    static func shouldLog(consecutiveFailures failures: Int, previousFailures: Int) -> Bool {
+        if delay(forConsecutiveFailures: failures) != delay(forConsecutiveFailures: previousFailures) { return true }
+        return failures > 0 && failures % 30 == 0
+    }
+
     static func delay(forConsecutiveFailures failures: Int) -> TimeInterval {
         guard failures > 0 else { return initialDelay }
         // Clamp the exponent so a night-long streak cannot overflow.
