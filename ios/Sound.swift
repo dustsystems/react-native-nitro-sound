@@ -4361,7 +4361,10 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         // the automatic mode above allows.
         request.contextualStrings = CommandVocabulary.contextualStrings
         commandRequest = request
-        bridgedLog("🎙️ [VC] recognition task started (automatic mode, supportsOnDevice: \(recognizer.supportsOnDeviceRecognition))")
+        // DUS-4292: during a failure streak, only on the backoff line's throttle.
+        if commandRestartBackoff.lastEndLogged {
+            bridgedLog("🎙️ [VC] recognition task started (automatic mode, supportsOnDevice: \(recognizer.supportsOnDeviceRecognition))")
+        }
 
         // For the restart backoff (DUS-2925): did this task run normally?
         // The handler runs on the recognizer's serial queue, so these
@@ -4377,16 +4380,19 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 self.bridgedLog("🎙️ [VC] SR result: \(text.count) chars isFinal: \(result.isFinal)")
                 self.commandResultCallback?(text, result.isFinal)
             }
-            if let error = error {
-                self.bridgedLog("⚠️ [VC] SR error: \(error.localizedDescription)")
-            }
             // Restart on end (final result / ~1-min server cap / silence / error)
             // while still active, with a backoff so a persistent failure can't spin
             // in a tight loop.
             // A task ends once: a second end callback (an error after a final
             // result) must not count as another failure.
-            if !ended && (error != nil || (result?.isFinal ?? false)) {
+            let endsTask = !ended && (error != nil || (result?.isFinal ?? false))
+            if let error = error, !endsTask {
+                // A late error after the task already ended: not part of a streak.
+                self.bridgedLog("⚠️ [VC] SR error: \(error.localizedDescription)")
+            }
+            if endsTask {
                 ended = true
+                let errorText = error?.localizedDescription
                 let lifetime = ProcessInfo.processInfo.systemUptime - startedAt
                 let heard = deliveredResult
                 let noSpeech = (error as NSError?).map {
@@ -4395,7 +4401,8 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 self.commandControlQueue.async {
                     // The task can be stopped or replaced while this waits.
                     guard self.commandTaskGate.accepts(token) else { return }
-                    self.restartCommandTaskIfActive(deliveredResult: heard, heardNoSpeech: noSpeech, lifetime: lifetime)
+                    self.restartCommandTaskIfActive(
+                        deliveredResult: heard, heardNoSpeech: noSpeech, lifetime: lifetime, errorText: errorText)
                 }
             }
         }
@@ -4404,13 +4411,20 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// Re-arm the recognition task after a backoff, if recognition is still active.
     /// The backoff grows while tasks keep failing and resets after one that ran
     /// normally (CommandRestartBackoff.swift). Runs on `commandControlQueue`.
-    private func restartCommandTaskIfActive(deliveredResult: Bool, heardNoSpeech: Bool, lifetime: TimeInterval) {
-        guard isCommandRecognitionActive else { return }
-        let failuresBefore = commandRestartBackoff.consecutiveFailures
+    /// `errorText` is the error that ended the task, logged here on the
+    /// backoff line's throttle (DUS-4292).
+    private func restartCommandTaskIfActive(
+        deliveredResult: Bool, heardNoSpeech: Bool, lifetime: TimeInterval, errorText: String?
+    ) {
+        guard isCommandRecognitionActive else {
+            if let errorText = errorText { bridgedLog("⚠️ [VC] SR error: \(errorText)") }
+            return
+        }
         let delay = commandRestartBackoff.delayAfterTaskEnded(
             deliveredResult: deliveredResult, heardNoSpeech: heardNoSpeech, lifetime: lifetime)
         let failures = commandRestartBackoff.consecutiveFailures
-        if CommandRestartBackoff.shouldLog(consecutiveFailures: failures, previousFailures: failuresBefore) {
+        if commandRestartBackoff.lastEndLogged {
+            if let errorText = errorText { bridgedLog("⚠️ [VC] SR error: \(errorText)") }
             if failures > 0 {
                 bridgedLog(String(format: "🎙️ [VC] restart backoff %.2fs (failed tasks in a row: %d, last lived %.2fs)", delay, failures, lifetime))
             } else {
