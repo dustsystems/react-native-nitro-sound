@@ -4400,7 +4400,11 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 } ?? false
                 self.commandControlQueue.async {
                     // The task can be stopped or replaced while this waits.
-                    guard self.commandTaskGate.accepts(token) else { return }
+                    // A stop that won the race still gets this one error line.
+                    guard self.commandTaskGate.accepts(token) else {
+                        if let errorText = errorText { self.bridgedLog("⚠️ [VC] SR error: \(errorText)") }
+                        return
+                    }
                     self.restartCommandTaskIfActive(
                         deliveredResult: heard, heardNoSpeech: noSpeech, lifetime: lifetime, errorText: errorText)
                 }
@@ -4416,10 +4420,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     private func restartCommandTaskIfActive(
         deliveredResult: Bool, heardNoSpeech: Bool, lifetime: TimeInterval, errorText: String?
     ) {
-        guard isCommandRecognitionActive else {
-            if let errorText = errorText { bridgedLog("⚠️ [VC] SR error: \(errorText)") }
-            return
-        }
+        guard isCommandRecognitionActive else { return }
         let delay = commandRestartBackoff.delayAfterTaskEnded(
             deliveredResult: deliveredResult, heardNoSpeech: heardNoSpeech, lifetime: lifetime)
         let failures = commandRestartBackoff.consecutiveFailures
