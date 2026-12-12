@@ -4240,6 +4240,29 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 promise.resolve(withResult: ())
                 return
             }
+            // DUS-4291: refuse while a full engine teardown is running. Its
+            // step 1c stops commands on this queue, but a start that ran after
+            // it and before the tap and engine were gone stayed marked active
+            // with nothing feeding it, and the next night's start then said
+            // "already active". teardownInFlight is set before step 1c and
+            // cleared only once the engine is destroyed, so: read false here,
+            // and step 1c is still to come and will stop this start; read
+            // true, and the engine is about to go. This covers
+            // performFullEngineTeardown (endEngineSession, setSessionMode);
+            // the sleep-capture release sets and clears the flag inside one
+            // engineControlQueue block and runs only when no night is open.
+            // Lock order: this queue, then engineControlQueue; no
+            // engineControlQueue block syncs onto this queue or takes
+            // engineInitLock (setSessionMode holds that lock across step 1c).
+            // A start may wait here behind a long engineControlQueue block
+            // (session deactivation, route recovery): latency, not a deadlock.
+            let tearingDown = self.engineControlQueue.sync { self.teardownInFlight }
+            if tearingDown {
+                self.bridgedLog("🎙️ [VC] command recognition not started: engine teardown in progress")
+                promise.reject(withError: RuntimeError.error(
+                    withMessage: "Command recognition not started: engine teardown in progress"))
+                return
+            }
             // Requires a live engine + input tap — both are set up at Start Journey.
             guard let engine = self.audioEngine, engine.isRunning, let pipeline = self.currentTapPipeline() else {
                 promise.reject(withError: RuntimeError.error(
