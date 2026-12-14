@@ -239,6 +239,11 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// recorder installs the tap at Start Journey and expects it to survive
     /// until stopRecorder/endEngineSession even while no segment is recording.
     private var tapOwnedByRecorder: Bool = false
+    /// True while engine recovery has taken the input tap off because the input's hardware
+    /// format changed under it, and has not put it back yet (DUS-4316). On tapControlQueue.
+    /// Cleared wherever the tap is removed on purpose, so recovery never revives a tap that
+    /// stopRecorder, a sleep-capture disarm or the teardown meant to remove.
+    private var inputTapDroppedByRecovery: Bool = false
     /// Serializes every tap install/remove decision and the two ownership
     /// flags above. Recorder start/stop run on global queues while sleep
     /// capture arms/disarms from its own serial queue — without this, a
@@ -612,6 +617,12 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             bridgedLog("⚠️ ENGINE: Restarting stopped engine")
             try restartAudioEngine()
         }
+
+        // DUS-4316: a fallback restart that worked runs without the input tap recovery took off.
+        // No-op unless recovery took it off and it is still off.
+        if sessionMode == .playAndRecord, engine.isRunning {
+            engineControlQueue.sync { self.reinstallInputTapAfterRecovery(engine) }
+        }
     }
 
     /// The recovery body — reconnects the player→mixer graph at the current hardware format and
@@ -656,6 +667,15 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             }
         }
 
+        // DUS-4316: on a play-and-record night the input tap holds the input node at the format
+        // it was installed with. When the hardware input format changes (headphones connect or
+        // disconnect, another output takes over), the engine cannot start against that tap
+        // (-10868, format not supported) and every recovery fails. Take it off first; it goes
+        // back at the new format once the engine runs (reinstallInputTapAfterRecovery).
+        if sessionMode == .playAndRecord {
+            dropInputTapIfFormatChanged(engine)
+        }
+
         let players = [audioPlayerNodeA, audioPlayerNodeB, audioPlayerNodeC, audioPlayerNodeD].compactMap { $0 }
         // The entire reconnect/prepare/start sequence runs in pure Objective-C
         // (ObjCExceptionCatcher.reconnectPlayers(_:engine:)) — an ObjC exception raised by
@@ -667,6 +687,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         do {
             try ObjCExceptionCatcher.reconnectPlayers(players, engine: engine)
             engineRecoveryFailed = false
+            if sessionMode == .playAndRecord {
+                reinstallInputTapAfterRecovery(engine)
+            }
             let mixHz = Int(engine.mainMixerNode.outputFormat(forBus: 0).sampleRate)
             let inHz = inputSampleRateForLog(engine)
             bridgedLog("   ↳ ✅ recovery succeeded — mixer=\(mixHz)Hz input=\(inHz)Hz")
@@ -679,6 +702,86 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             bridgedLog("   ↳ ❌ recovery FAILED — \(reason)")
             emitEngineEvent("engineRecoveryFailed", reason)
             noteRestartRefused(site: "recover", error: ns)
+        }
+    }
+
+    /// Takes the input tap off when the input's hardware format no longer matches the format the
+    /// tap holds the input node at (DUS-4316). Runs on engineControlQueue, inside
+    /// recoverEngineLocked; it takes tapControlQueue, and no code waits on engineControlQueue
+    /// while holding tapControlQueue, so the nesting cannot deadlock. A matching format leaves
+    /// the tap alone, as before.
+    private func dropInputTapIfFormatChanged(_ engine: AVAudioEngine) {
+        let input = engine.inputNode
+        let hardware = input.inputFormat(forBus: 0)
+        let tapSide = input.outputFormat(forBus: 0)
+        guard hardware.sampleRate > 0, hardware.channelCount > 0,
+              hardware.sampleRate != tapSide.sampleRate || hardware.channelCount != tapSide.channelCount else {
+            return
+        }
+        tapControlQueue.sync {
+            guard isInputTapInstalled else { return }
+            do {
+                try ObjCExceptionCatcher.removeTap(on: input, bus: 0)
+                isInputTapInstalled = false
+                inputTapDroppedByRecovery = true
+                bridgedLog("   ↳ 🎙️ input format changed \(Int(tapSide.sampleRate))Hz/\(tapSide.channelCount)ch → \(Int(hardware.sampleRate))Hz/\(hardware.channelCount)ch: tap taken off for the restart")
+            } catch {
+                bridgedLog("   ↳ ⚠️ could not take the stale input tap off: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Puts the tap dropInputTapIfFormatChanged took off back on, at the format the input has now,
+    /// with a recorder pipeline rebuilt for it (the DUS-3366 reinstall path). Runs on
+    /// engineControlQueue after a successful restart. Skips when nothing was taken off or another
+    /// path already put a tap back. A failure goes to the night trail (`inputTapReinstallFailed`).
+    private func reinstallInputTapAfterRecovery(_ engine: AVAudioEngine) {
+        var reinstalledFormat: AVAudioFormat?
+        tapControlQueue.sync {
+            guard inputTapDroppedByRecovery else { return }
+            inputTapDroppedByRecovery = false
+            guard !isInputTapInstalled else { return }
+            // Only for a consumer that still wants the input; otherwise the microphone would come
+            // back on for nothing.
+            guard tapOwnedByRecorder || spsc_load_acquire_i64(sleepCaptureFanOutArmed) != 0 || isCommandRecognitionActive else {
+                bridgedLog("   ↳ input tap not reinstalled: nothing uses it any more")
+                return
+            }
+            // The hardware side, not outputFormat: after the restart the input node's output side
+            // can still report the old rate, and installTap requires the hardware rate
+            // ("format.sampleRate == inputHWFormat.sampleRate", seen in the simulator).
+            let input = engine.inputNode
+            let format = input.inputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                bridgedLog("   ↳ ❌ input tap not reinstalled: no input format")
+                emitEngineEvent("inputTapReinstallFailed", "reason=no_input_format")
+                return
+            }
+            let reinstall = resolveTapReinstall(format: format)
+            do {
+                try ObjCExceptionCatcher.installTap(
+                    on: input,
+                    bus: 0,
+                    bufferSize: 1024,
+                    format: format,
+                    block: makeInputTapBlock(ring: reinstall.pipeline?.ring),
+                    removeFirst: false
+                )
+                isInputTapInstalled = true
+                publishTapReinstall(reinstall)
+                reinstalledFormat = format
+                bridgedLog("   ↳ 🎙️🟠 TAP REINSTALLED after recovery at \(Int(format.sampleRate))Hz/\(format.channelCount)ch")
+                emitEngineEvent("inputTapReinstalled", "input=\(Int(format.sampleRate))Hz")
+            } catch {
+                let ns = error as NSError
+                bridgedLog("   ↳ ❌ input tap reinstall after recovery failed: \(ns.localizedDescription)")
+                emitEngineEvent("inputTapReinstallFailed", "\(ns.domain) code=\(ns.code)")
+            }
+        }
+        // Sleep capture (a third consumer of this tap) built its converter for the old rate.
+        // Async on its own queue, so nothing here waits on it.
+        if let reinstalledFormat {
+            SleepCapture.shared.inputFormatChanged(to: reinstalledFormat)
         }
     }
 
@@ -1544,6 +1647,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                         engine.inputNode.removeTap(onBus: 0)
                         self.speechClassifier.stop()  // DUS-3437: no tap, no speech to classify
                         self.isInputTapInstalled = false
+                        self.inputTapDroppedByRecovery = false
                         self.tapOwnedByRecorder = false
                         self.stopTapMonitor()
                         self.bridgedLog("🎙️⚪ RECORDING TAP REMOVED - mic indicator should disappear if tap was the cause")
@@ -1670,6 +1774,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                     self.speechClassifier.stop()  // DUS-3437: no tap, no speech to classify
                 }
                 self.isInputTapInstalled = false
+                self.inputTapDroppedByRecovery = false
                 self.tapOwnedByRecorder = false
                 self.stopTapMonitor()
                 self.bridgedLog("🎙️⚪ RECORDING TAP REMOVED (endEngineSession)")
@@ -4733,11 +4838,16 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                         }
                     }
                 }
-            } else if isInputTapInstalled, !tapOwnedByRecorder, !isCommandRecognitionActive {
-                audioEngine?.inputNode.removeTap(onBus: 0)
-                isInputTapInstalled = false
-                stopTapMonitor()
-                bridgedLog("🎙️⚪ SLEEP-CAPTURE TAP REMOVED (disarm, no other consumer)")
+            } else if !tapOwnedByRecorder, !isCommandRecognitionActive {
+                // Nothing else wants the input: a tap recovery took off must not come back either
+                // (DUS-4316), whether or not one is installed right now.
+                inputTapDroppedByRecovery = false
+                if isInputTapInstalled {
+                    audioEngine?.inputNode.removeTap(onBus: 0)
+                    isInputTapInstalled = false
+                    stopTapMonitor()
+                    bridgedLog("🎙️⚪ SLEEP-CAPTURE TAP REMOVED (disarm, no other consumer)")
+                }
             }
         }
     }

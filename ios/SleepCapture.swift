@@ -1108,6 +1108,29 @@ final class SleepCapture {
         log?("😴⏸️ [SC] suspended (\(cause)) — clip checkpointed, awaiting recovery")
     }
 
+    /// Sound's engine recovery put the shared input tap back at a new hardware format
+    /// (DUS-4316); until now the converter expected the old rate. Rebuilds only the converter,
+    /// on this queue, where the drain runs. It never detaches or arms the fan-out: the tap stays
+    /// as recovery left it, and a dream-recording pause stays paused. When not attached, the next
+    /// attach builds the converter from the current format anyway.
+    func inputFormatChanged(to hw: AVAudioFormat) {
+        queue.async { [weak self] in
+            guard let self, self.active, self.hwFormat != nil else { return }
+            guard hw.sampleRate > 0, hw.channelCount > 0,
+                  let monoHw = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: hw.sampleRate, channels: 1, interleaved: false),
+                  let target = self.float16kFormat,
+                  let conv = AVAudioConverter(from: monoHw, to: target) else {
+                self.log?("❌ [SC] converter rebuild for \(hw) failed; the watchdog reattach remains")
+                return
+            }
+            self.hwFormat = monoHw
+            self.converter = conv
+            self.frameAccum.removeAll(keepingCapacity: true)
+            self.vadAccum.removeAll(keepingCapacity: true)
+            self.log?("😴🔁 [SC] converter rebuilt for hw \(Int(hw.sampleRate)) Hz (input format changed)")
+        }
+    }
+
     /// Detach + re-attach to the shared engine's tap (doc 04's rebuild,
     /// minus the engine: Sound's ensure hook restarts the ONE engine and
     /// reinstalls the tap if either went away; this class only rebuilds its
