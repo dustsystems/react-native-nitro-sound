@@ -60,7 +60,9 @@ final class MainTrackFadeController {
 
     /// Resume `node` with a 0.1 s fade-in. A node that is neither paused nor
     /// fading is left alone (as `play()` on a playing node did before).
-    func resume(node: AVAudioPlayerNode) {
+    /// Throws when `play()` raises (DUS-4305: the engine is stopped after a
+    /// failed recovery); a paused node then keeps its volume.
+    func resume(node: AVAudioPlayerNode) throws {
         lock.lock()
         defer { lock.unlock() }
         let target: Float
@@ -70,12 +72,17 @@ final class MainTrackFadeController {
             target = fading
         } else if node.isPlaying {
             supersedeLocked()
-            node.play()
+            try ObjCExceptionCatcher.play(node)
             return
         } else {
             target = node.volume
             node.volume = 0
-            node.play()
+            do {
+                try ObjCExceptionCatcher.play(node)
+            } catch {
+                node.volume = target
+                throw error
+            }
         }
         startLocked(node: node, target: target, fadingOut: false)
     }
