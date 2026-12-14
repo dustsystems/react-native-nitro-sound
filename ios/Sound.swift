@@ -617,6 +617,12 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             bridgedLog("⚠️ ENGINE: Restarting stopped engine")
             try restartAudioEngine()
         }
+
+        // DUS-4316: a fallback restart that worked runs without the input tap recovery took off.
+        // No-op unless recovery took it off and it is still off.
+        if sessionMode == .playAndRecord, engine.isRunning {
+            engineControlQueue.sync { self.reinstallInputTapAfterRecovery(engine) }
+        }
     }
 
     /// The recovery body — reconnects the player→mixer graph at the current hardware format and
@@ -730,11 +736,17 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
     /// engineControlQueue after a successful restart. Skips when nothing was taken off or another
     /// path already put a tap back. A failure goes to the night trail (`inputTapReinstallFailed`).
     private func reinstallInputTapAfterRecovery(_ engine: AVAudioEngine) {
-        var reinstalled = false
+        var reinstalledFormat: AVAudioFormat?
         tapControlQueue.sync {
             guard inputTapDroppedByRecovery else { return }
             inputTapDroppedByRecovery = false
             guard !isInputTapInstalled else { return }
+            // Only for a consumer that still wants the input; otherwise the microphone would come
+            // back on for nothing.
+            guard tapOwnedByRecorder || spsc_load_acquire_i64(sleepCaptureFanOutArmed) != 0 || isCommandRecognitionActive else {
+                bridgedLog("   ↳ input tap not reinstalled: nothing uses it any more")
+                return
+            }
             // The hardware side, not outputFormat: after the restart the input node's output side
             // can still report the old rate, and installTap requires the hardware rate
             // ("format.sampleRate == inputHWFormat.sampleRate", seen in the simulator).
@@ -757,7 +769,7 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 )
                 isInputTapInstalled = true
                 publishTapReinstall(reinstall)
-                reinstalled = true
+                reinstalledFormat = format
                 bridgedLog("   ↳ 🎙️🟠 TAP REINSTALLED after recovery at \(Int(format.sampleRate))Hz/\(format.channelCount)ch")
                 emitEngineEvent("inputTapReinstalled", "input=\(Int(format.sampleRate))Hz")
             } catch {
@@ -768,8 +780,8 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         }
         // Sleep capture (a third consumer of this tap) built its converter for the old rate.
         // Async on its own queue, so nothing here waits on it.
-        if reinstalled {
-            SleepCapture.shared.inputFormatChanged()
+        if let reinstalledFormat {
+            SleepCapture.shared.inputFormatChanged(to: reinstalledFormat)
         }
     }
 
@@ -4826,12 +4838,16 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                         }
                     }
                 }
-            } else if isInputTapInstalled, !tapOwnedByRecorder, !isCommandRecognitionActive {
-                audioEngine?.inputNode.removeTap(onBus: 0)
-                isInputTapInstalled = false
+            } else if !tapOwnedByRecorder, !isCommandRecognitionActive {
+                // Nothing else wants the input: a tap recovery took off must not come back either
+                // (DUS-4316), whether or not one is installed right now.
                 inputTapDroppedByRecovery = false
-                stopTapMonitor()
-                bridgedLog("🎙️⚪ SLEEP-CAPTURE TAP REMOVED (disarm, no other consumer)")
+                if isInputTapInstalled {
+                    audioEngine?.inputNode.removeTap(onBus: 0)
+                    isInputTapInstalled = false
+                    stopTapMonitor()
+                    bridgedLog("🎙️⚪ SLEEP-CAPTURE TAP REMOVED (disarm, no other consumer)")
+                }
             }
         }
     }

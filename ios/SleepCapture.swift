@@ -1109,12 +1109,25 @@ final class SleepCapture {
     }
 
     /// Sound's engine recovery put the shared input tap back at a new hardware format
-    /// (DUS-4316). Rebuild the converter chain against it, the same reattach the watchdog does;
-    /// until then the ring would carry buffers at a rate the converter was not built for.
-    func inputFormatChanged() {
+    /// (DUS-4316); until now the converter expected the old rate. Rebuilds only the converter,
+    /// on this queue, where the drain runs. It never detaches or arms the fan-out: the tap stays
+    /// as recovery left it, and a dream-recording pause stays paused. When not attached, the next
+    /// attach builds the converter from the current format anyway.
+    func inputFormatChanged(to hw: AVAudioFormat) {
         queue.async { [weak self] in
-            guard let self, self.active else { return }
-            self.attemptReattach(cause: "input-format-changed")
+            guard let self, self.active, self.hwFormat != nil else { return }
+            guard hw.sampleRate > 0, hw.channelCount > 0,
+                  let monoHw = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: hw.sampleRate, channels: 1, interleaved: false),
+                  let target = self.float16kFormat,
+                  let conv = AVAudioConverter(from: monoHw, to: target) else {
+                self.log?("❌ [SC] converter rebuild for \(hw) failed; the watchdog reattach remains")
+                return
+            }
+            self.hwFormat = monoHw
+            self.converter = conv
+            self.frameAccum.removeAll(keepingCapacity: true)
+            self.vadAccum.removeAll(keepingCapacity: true)
+            self.log?("😴🔁 [SC] converter rebuilt for hw \(Int(hw.sampleRate)) Hz (input format changed)")
         }
     }
 
