@@ -2603,6 +2603,20 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         return "UNKNOWN"
     }
 
+    /// `play()` through the ObjC exception boundary (DUS-4305). After a failed engine recovery
+    /// the engine stays stopped, and on iOS 17 `play()` on a node whose engine is not running
+    /// raises an NSException (`required condition is false: _engine->IsRunning()`) that no Swift
+    /// do/catch can see, so the app traps. Caught here, it becomes an ordinary thrown error the
+    /// caller handles like any other playback failure.
+    private func playThroughBoundary(_ node: AVAudioPlayerNode, site: String) throws {
+        do {
+            try ObjCExceptionCatcher.play(node)
+        } catch {
+            bridgedLog("⚠️ SKIPPED PLAY — play() raised at \(site) (Node \(getNodeName(for: node))): \(error.localizedDescription)")
+            throw error
+        }
+    }
+
     private func scheduleMoreLoops(audioFile: AVAudioFile, playerNode: AVAudioPlayerNode) {
         guard self.shouldLoopPlayback else {
             return
@@ -2653,7 +2667,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             // Resume playback
             if let playerNode = self.currentPlayerNode {
                 if !playerNode.isPlaying {
-                    playerNode.play()
+                    guard (try? self.playThroughBoundary(playerNode, site: "remote play")) != nil else {
+                        return .commandFailed
+                    }
                     self.updateNowPlayingPlaybackState(isPlaying: true)
                     DispatchQueue.main.async {
                         self.startPlayTimer()
@@ -2702,7 +2718,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                     // Notify JS/UI that pause was triggered from lock screen/headphones
                     self.pauseCallback?()
                 } else {
-                    playerNode.play()
+                    guard (try? self.playThroughBoundary(playerNode, site: "remote toggle")) != nil else {
+                        return .commandFailed
+                    }
                     self.updateNowPlayingPlaybackState(isPlaying: true)
                     DispatchQueue.main.async {
                         self.startPlayTimer()
@@ -3140,6 +3158,8 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
 
     /// Silence for the start node to render while its volume change applies.
     private static let loopLeadInSeconds: Double = 0.05
+    /// DUS-4305: shortest wait before a loop crossfade that play() refused is tried again.
+    private static let loopRetryMinDelay: TimeInterval = 5.0
 
     private func startSeamlessLoop(audioFile: AVAudioFile, url: URL, startsBelowRestingVolume: Bool) {
         guard let primaryNode = self.currentPlayerNode else { return }
@@ -3241,11 +3261,24 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         newNode.scheduleFile(audioFile, at: nil, completionHandler: nil)
         // Pre-schedule next iteration to prevent gaps (maintains buffer queue)
         newNode.scheduleFile(audioFile, at: nil, completionHandler: nil)
-        newNode.play()
+
+        let crossfadeStartTime = max(0, totalDuration - self.loopCrossfadeDuration)
+        do {
+            try self.playThroughBoundary(newNode, site: "loop crossfade")
+        } catch {
+            // The engine is stopped (DUS-4305: a failed recovery). Leave the current node as it
+            // is and try the crossfade again one loop later, so the loop carries on once a later
+            // recovery or restart brings the engine back. The next attempt stops and resets
+            // this node before scheduling it again.
+            // The retry waits at least loopRetryMinDelay so a file shorter than the crossfade
+            // cannot spin on an immediate timer while the engine stays down.
+            self.isLoopCrossfadeActive = false
+            self.scheduleLoopCrossfade(after: max(crossfadeStartTime, Self.loopRetryMinDelay), audioFile: audioFile, url: url)
+            return
+        }
 
         // Schedule next crossfade IMMEDIATELY (before crossfade completes)
         // This ensures timing is relative to when playback STARTED, not when fade finishes
-        let crossfadeStartTime = max(0, totalDuration - self.loopCrossfadeDuration)
         self.scheduleLoopCrossfade(after: crossfadeStartTime, audioFile: audioFile, url: url)
 
         // Crossfade - use actual node volume, not stored playbackVolume.
@@ -3414,12 +3447,20 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
         let promise = Promise<String>()
 
         if let playerNode = self.currentPlayerNode {
-            // DUS-3349: fade in over 0.1 s, like the ambient loop below, so
-            // the resume doesn't click.
-            if self.isLoopCrossfadeActive {
-                playerNode.play()
-            } else {
-                self.mainTrackFade.resume(node: playerNode)
+            // DUS-4305: each play() goes through the ObjC exception boundary;
+            // a stopped engine rejects the resume instead of trapping.
+            do {
+                // DUS-3349: fade in over 0.1 s, like the ambient loop below, so
+                // the resume doesn't click.
+                if self.isLoopCrossfadeActive {
+                    try self.playThroughBoundary(playerNode, site: "resumePlayer")
+                } else {
+                    try self.mainTrackFade.resume(node: playerNode)
+                }
+            } catch {
+                self.bridgedLog("⚠️ resumePlayer: play() raised (Node \(self.getNodeName(for: playerNode))): \(error.localizedDescription)")
+                promise.reject(withError: RuntimeError.error(withMessage: "Resume failed: \(error.localizedDescription)"))
+                return promise
             }
 
             // Also resume ambient loop if it was playing (uses dedicated Player D)
@@ -3428,11 +3469,19 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                 if !playerD.isPlaying {
                     playerD.volume = 0.0  // Start at 0
                 }
-                playerD.play()
-
-                // Quick fade in (100ms) to the current target — the latest
-                // setAmbientVolume, not the level the pause started from
-                self.ambientVolume.rampUp(node: playerD, duration: 0.1)
+                do {
+                    try self.playThroughBoundary(playerD, site: "resumePlayer ambient")
+                    // Quick fade in (100ms) to the current target — the latest
+                    // setAmbientVolume, not the level the pause started from
+                    self.ambientVolume.rampUp(node: playerD, duration: 0.1)
+                } catch {
+                    // The main track is already playing, so the resume stands; only the
+                    // ambient loop is dropped, and the log says so.
+                    self.bridgedLog("⚠️ resumePlayer: ambient play() raised, ambient loop dropped: \(error.localizedDescription)")
+                    self.isAmbientLoopPlaying = false
+                    playerD.stop()
+                    playerD.reset()
+                }
             }
 
             self.updateNowPlayingPlaybackState(isPlaying: true)
@@ -3614,7 +3663,13 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
             // Restore state
             playerNode.volume = volume
             if wasPlaying {
-                playerNode.play()
+                do {
+                    try self.playThroughBoundary(playerNode, site: "seekToPlayer")
+                } catch {
+                    self.finishSeek(generation: generation)
+                    promise.reject(withError: RuntimeError.error(withMessage: "Seek could not resume playback: \(error.localizedDescription)"))
+                    return
+                }
             }
 
             let seekTimeSeconds = Double(clampedFrame) / sampleRate
@@ -4825,7 +4880,9 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                     self.bridgedLog("⚠️ ENGINE NOT RUNNING at crossfadeTo entry")
                 }
 
-                // Cancel seamless loop timer from previous track
+                // Cancel seamless loop timer from previous track. DUS-4305: remember
+                // whether it was armed, so a refused play() below can re-arm it.
+                let outgoingLoopWasArmed = self.loopCrossfadeTimer != nil
                 self.loopCrossfadeTimer?.cancel()
                 self.loopCrossfadeTimer = nil
                 self.isLoopCrossfadeActive = false
@@ -4891,7 +4948,23 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                     newNode.scheduleFile(audioFile, at: nil, completionHandler: nil)
                 }
 
-                newNode.play()
+                // DUS-4305: through the ObjC exception boundary. A stopped engine
+                // (a failed recovery) rejects this crossfade below instead of
+                // trapping; the outgoing node stays current.
+                do {
+                    try self.playThroughBoundary(newNode, site: "crossfadeTo")
+                } catch {
+                    // The outgoing loop keeps its node, so it must keep its loop retry too,
+                    // or it never comes back after the engine does.
+                    // The URL comes from currentLoopingFileURI, the value the loop's own
+                    // guard compares against.
+                    if outgoingLoopWasArmed, let outgoingFile = self.currentAudioFile,
+                       let loopingURI = self.currentLoopingFileURI,
+                       let outgoingURL = URL(string: loopingURI) {
+                        self.scheduleLoopCrossfade(after: Self.loopRetryMinDelay, audioFile: outgoingFile, url: outgoingURL)
+                    }
+                    throw error
+                }
                 let outgoingNode = self.currentPlayerNode
                 let currentNodeName = self.getNodeName(for: outgoingNode)
                 let newNodeName = self.getNodeName(for: newNode)
@@ -5053,8 +5126,18 @@ final class HybridSound: HybridSoundSpec_base, HybridSoundSpec_protocol, SNResul
                     self?.scheduleMoreAmbientLoops(audioFile: audioFile, playerNode: playerD)
                 }
 
-                // Play
-                playerD.play()
+                // Play. DUS-4305: through the ObjC exception boundary; on a
+                // stopped engine the loop is cleared and the call rejects.
+                do {
+                    try self.playThroughBoundary(playerD, site: "startAmbientLoop")
+                } catch {
+                    // Cleared first: stop() fires the last schedule's handler, which
+                    // would otherwise queue more of this file on D.
+                    self.isAmbientLoopPlaying = false
+                    playerD.stop()
+                    playerD.reset()
+                    throw error
+                }
                 self.isAmbientLoopPlaying = true
 
                 // Fade in if requested — ramps to the live target, so a
