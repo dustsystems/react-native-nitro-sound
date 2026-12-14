@@ -1108,6 +1108,16 @@ final class SleepCapture {
         log?("😴⏸️ [SC] suspended (\(cause)) — clip checkpointed, awaiting recovery")
     }
 
+    /// Sound's engine recovery put the shared input tap back at a new hardware format
+    /// (DUS-4316). Rebuild the converter chain against it, the same reattach the watchdog does;
+    /// until then the ring would carry buffers at a rate the converter was not built for.
+    func inputFormatChanged() {
+        queue.async { [weak self] in
+            guard let self, self.active else { return }
+            self.attemptReattach(cause: "input-format-changed")
+        }
+    }
+
     /// Detach + re-attach to the shared engine's tap (doc 04's rebuild,
     /// minus the engine: Sound's ensure hook restarts the ONE engine and
     /// reinstalls the tap if either went away; this class only rebuilds its

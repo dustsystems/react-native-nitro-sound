@@ -43,6 +43,17 @@ NS_ASSUME_NONNULL_BEGIN
                    error:(NSError **)error
     NS_SWIFT_NAME(installTap(on:bus:bufferSize:format:block:removeFirst:));
 
+/// Removes the tap on `node`'s `bus` — entirely in Objective-C, inside `@try/@catch`.
+///
+/// Same reason as the methods around it: `removeTapOnBus:` raises `NSException` on a bad graph,
+/// and Swift `do/catch` cannot see it. Used by the engine recovery to drop an input tap whose
+/// format the hardware no longer has before restarting the engine (DUS-4316). Returns `YES` on
+/// success. On `NO`, `*error` is an `NSError` built from the caught `NSException` (domain
+/// `ObjCException`).
++ (BOOL)removeTapOnNode:(AVAudioNode *)node
+                  onBus:(AVAudioNodeBus)bus
+                  error:(NSError **)error NS_SWIFT_NAME(removeTap(on:bus:));
+
 /// Starts `node` (`play`) — entirely in Objective-C, inside `@try/@catch`.
 ///
 /// Same reason as the two methods above: `play` raises `NSException` when the node's engine

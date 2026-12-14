@@ -66,6 +66,22 @@ NSString *const ObjCExceptionCatcherErrorDomain = @"ObjCException";
     }
 }
 
++ (BOOL)removeTapOnNode:(AVAudioNode *)node onBus:(AVAudioNodeBus)bus error:(NSError **)error {
+    @try {
+        [node removeTapOnBus:bus];
+        return YES;
+    } @catch (NSException *exception) {
+        if (error) {
+            NSDictionary *userInfo = @{
+                NSLocalizedDescriptionKey : exception.reason ?: @"unknown ObjC exception",
+                @"ExceptionName" : exception.name ?: @"unknown",
+            };
+            *error = [NSError errorWithDomain:ObjCExceptionCatcherErrorDomain code:-1 userInfo:userInfo];
+        }
+        return NO;
+    }
+}
+
 + (BOOL)playNode:(AVAudioPlayerNode *)node error:(NSError **)error {
     @try {
         [node play];
