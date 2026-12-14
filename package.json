@@ -38,6 +38,7 @@
   ],
   "scripts": {
     "test": "jest",
+    "test:ios": "swiftc -parse-as-library ios/CommandRestartBackoff.swift ios-tests/CommandRestartBackoffTests.swift -o \"${TMPDIR:-/tmp}/nitro-sound-backoff-tests\" && \"${TMPDIR:-/tmp}/nitro-sound-backoff-tests\"",
     "typecheck": "tsc",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "lint:fix": "eslint \"**/*.{js,ts,tsx}\" --fix",

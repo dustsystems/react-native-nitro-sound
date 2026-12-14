@@ -22,7 +22,7 @@ import Foundation
 ///
 /// Pure: no audio, speech or clock dependencies, so it can be tested on its
 /// own. `Sound` owns one, mutates it only on commandControlQueue, and does
-/// the logging.
+/// the logging, throttled by `shouldLog` (DUS-4292).
 struct CommandRestartBackoff {
     static let initialDelay: TimeInterval = 0.25
     static let maxDelay: TimeInterval = 2.0
@@ -31,9 +31,16 @@ struct CommandRestartBackoff {
     /// Tasks in a row that ended without running normally.
     private(set) var consecutiveFailures = 0
 
+    /// Whether the last task end passed `shouldLog`. `Sound` logs that end's
+    /// error and the next task's start line only when this is true, so a
+    /// failure streak logs on the same throttle as the backoff line. True
+    /// before any task has ended, so the first task of a start is logged.
+    private(set) var lastEndLogged = true
+
     /// Forget earlier failures. Called when recognition starts afresh.
     mutating func reset() {
         consecutiveFailures = 0
+        lastEndLogged = true
     }
 
     /// Records how a task ended and returns the wait before the next one.
@@ -47,16 +54,16 @@ struct CommandRestartBackoff {
         heardNoSpeech: Bool = false,
         lifetime: TimeInterval
     ) -> TimeInterval {
+        let failuresBefore = consecutiveFailures
         if deliveredResult || heardNoSpeech || lifetime >= Self.healthyLifetime {
             consecutiveFailures = 0
         } else {
             consecutiveFailures += 1
         }
+        lastEndLogged = Self.shouldLog(consecutiveFailures: consecutiveFailures, previousFailures: failuresBefore)
         return Self.delay(forConsecutiveFailures: consecutiveFailures)
     }
 
-    /// `initialDelay` for no failures, doubled for each failure, capped at
-    /// `maxDelay`.
     /// The recognizer's "no speech detected" error: kAFAssistantErrorDomain 1110.
     static func isNoSpeechError(domain: String, code: Int) -> Bool {
         domain == "kAFAssistantErrorDomain" && code == 1110
@@ -70,6 +77,8 @@ struct CommandRestartBackoff {
         return failures > 0 && failures % 30 == 0
     }
 
+    /// `initialDelay` for no failures, doubled for each failure, capped at
+    /// `maxDelay`.
     static func delay(forConsecutiveFailures failures: Int) -> TimeInterval {
         guard failures > 0 else { return initialDelay }
         // Clamp the exponent so a night-long streak cannot overflow.
